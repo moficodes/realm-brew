@@ -1,0 +1,321 @@
+name: Dependency & Security Health Check
+
+on:
+  schedule:
+    # Run every 2 days at 09:00 UTC
+    - cron: "0 9 */2 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: "dependency-health"
+  cancel-in-progress: true
+
+jobs:
+  check-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check outdated dependencies and security advisories
+        run: |
+          npm outdated --json > /tmp/outdated.json || true
+          npm audit --json > /tmp/audit.json || true
+
+      - name: Sync dependency and vulnerability issues
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require('node:fs');
+            const crypto = require('node:crypto');
+
+            function readJsonReport(filePath, { allowEmpty }) {
+              let raw = '';
+              try {
+                raw = fs.readFileSync(filePath, 'utf8').trim();
+              } catch (err) {
+                throw new Error(`Failed to read ${filePath}: ${err.message}`);
+              }
+              if (!raw) {
+                if (allowEmpty) return {};
+                throw new Error(`${filePath} is empty`);
+              }
+              let parsed;
+              try {
+                parsed = JSON.parse(raw);
+              } catch (err) {
+                throw new Error(`Failed to parse JSON in ${filePath}: ${err.message}`);
+              }
+              if (parsed && parsed.error) {
+                const detail = parsed.error.summary || parsed.error.code || JSON.stringify(parsed.error);
+                throw new Error(`npm command reported an error in ${filePath}: ${detail}`);
+              }
+              return parsed;
+            }
+
+            let outdatedData;
+            let auditData;
+            try {
+              outdatedData = readJsonReport('/tmp/outdated.json', { allowEmpty: true });
+              auditData = readJsonReport('/tmp/audit.json', { allowEmpty: false });
+            } catch (err) {
+              core.setFailed(err.message);
+              return;
+            }
+
+            if (typeof auditData.vulnerabilities !== 'object' || auditData.vulnerabilities === null) {
+              core.setFailed('Unexpected npm audit --json output: missing vulnerabilities object');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            const openIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'open',
+              per_page: 100,
+            });
+            const repoIssues = openIssues.filter((issue) => !issue.pull_request);
+
+            function extractHash(body) {
+              const match = (body || '').match(/<!--\s*dependency-health-hash:([a-f0-9]+)\s*-->/);
+              return match ? match[1] : null;
+            }
+
+            function hashPayload(payload) {
+              return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+            }
+
+            function escapeCell(value) {
+              return String(value ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+            }
+
+            async function syncTrackedIssue({
+              marker,
+              hasFindings,
+              title,
+              body,
+              labels,
+              resolvedComment,
+              updatedComment,
+            }) {
+              const existing = repoIssues.find((issue) => (issue.body || '').includes(marker));
+
+              if (!hasFindings) {
+                if (existing) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: existing.number,
+                    body: resolvedComment,
+                  });
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number: existing.number,
+                    state: 'closed',
+                    state_reason: 'completed',
+                  });
+                  core.info(`Closed resolved issue #${existing.number} (${marker})`);
+                } else {
+                  core.info(`No findings and no open issue for ${marker}`);
+                }
+                return;
+              }
+
+              if (!existing) {
+                const created = await github.rest.issues.create({
+                  owner,
+                  repo,
+                  title,
+                  body,
+                  labels,
+                });
+                core.info(`Created issue #${created.data.number} for ${marker}`);
+                return;
+              }
+
+              const existingHash = extractHash(existing.body);
+              const nextHash = extractHash(body);
+              if (existingHash === nextHash && existing.title === title) {
+                core.info(`Issue #${existing.number} is already up to date for ${marker}`);
+                return;
+              }
+
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: existing.number,
+                title,
+                body,
+              });
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body: updatedComment,
+              });
+              core.info(`Updated issue #${existing.number} for ${marker}`);
+            }
+
+            // 1. Sync vulnerability findings (npm audit)
+            const VULN_MARKER = '<!-- dependency-health:vulnerabilities -->';
+            const SEVERITY_ORDER = { critical: 0, high: 1, moderate: 2, low: 3, info: 4 };
+
+            const vulnEntries = Object.entries(auditData.vulnerabilities)
+              .map(([pkg, info]) => {
+                const advisories = (Array.isArray(info.via) ? info.via : [])
+                  .map((v) => {
+                    if (typeof v === 'string') {
+                      return { label: `via ${v}`, url: null };
+                    }
+                    const label = v.title || v.name || 'Advisory';
+                    return { label, url: v.url || null };
+                  });
+
+                let fixText = 'No';
+                if (info.fixAvailable === true) {
+                  fixText = 'Yes';
+                } else if (info.fixAvailable && typeof info.fixAvailable === 'object') {
+                  const suffix = info.fixAvailable.isSemVerMajor ? ' (major)' : '';
+                  fixText = `${info.fixAvailable.name}@${info.fixAvailable.version}${suffix}`;
+                }
+
+                return {
+                  pkg,
+                  severity: (info.severity || 'info').toLowerCase(),
+                  isDirect: Boolean(info.isDirect),
+                  advisories,
+                  fixText,
+                };
+              })
+              .sort((a, b) => {
+                const sa = SEVERITY_ORDER[a.severity] ?? 99;
+                const sb = SEVERITY_ORDER[b.severity] ?? 99;
+                if (sa !== sb) return sa - sb;
+                return a.pkg.localeCompare(b.pkg);
+              });
+
+            const vulnHash = hashPayload(
+              vulnEntries.map((v) => ({
+                pkg: v.pkg,
+                severity: v.severity,
+                isDirect: v.isDirect,
+                advisories: v.advisories,
+                fixText: v.fixText,
+              }))
+            );
+
+            const vulnRows = vulnEntries.map((v) => {
+              const advisoryCell =
+                v.advisories.length > 0
+                  ? v.advisories
+                      .map((a) => (a.url ? `[${escapeCell(a.label)}](${a.url})` : escapeCell(a.label)))
+                      .join('; ')
+                  : 'See `npm audit`';
+              return `| \`${escapeCell(v.pkg)}\` | ${escapeCell(v.severity)} | ${v.isDirect ? 'Yes' : 'No'} | ${advisoryCell} | \`${escapeCell(v.fixText)}\` |`;
+            });
+
+            const vulnBody = [
+              VULN_MARKER,
+              `<!-- dependency-health-hash:${vulnHash} -->`,
+              '',
+              `Automated security check found **${vulnEntries.length}** vulnerable package(s) via \`npm audit\`.`,
+              '',
+              '| Package | Severity | Direct | Advisories | Fix Available |',
+              '| --- | --- | --- | --- | --- |',
+              ...vulnRows,
+              '',
+              `Run \`npm audit\` locally for details. Checked in [workflow run ${context.runId}](${runUrl}).`,
+            ].join('\n');
+
+            await syncTrackedIssue({
+              marker: VULN_MARKER,
+              hasFindings: vulnEntries.length > 0,
+              title: `[Security] Dependency vulnerabilities detected (${vulnEntries.length})`,
+              body: vulnBody,
+              labels: ['needs-triage', 'bug'],
+              updatedComment: `Updated vulnerability report from [workflow run ${context.runId}](${runUrl}).`,
+              resolvedComment: `All previously detected dependency vulnerabilities are now resolved ([workflow run ${context.runId}](${runUrl})). Closing issue.`,
+            });
+
+            // 2. Sync outdated dependencies (npm outdated)
+            const OUTDATED_MARKER = '<!-- dependency-health:outdated -->';
+            const UPDATE_ORDER = { major: 0, minor: 1, patch: 2, other: 3 };
+
+            function parseSemver(version) {
+              const match = String(version || '').match(/^(\d+)\.(\d+)\.(\d+)/);
+              if (!match) return null;
+              return [Number(match[1]), Number(match[2]), Number(match[3])];
+            }
+
+            function classifyUpdate(current, latest) {
+              const c = parseSemver(current);
+              const l = parseSemver(latest);
+              if (!c || !l) return 'other';
+              if (l[0] !== c[0]) return 'major';
+              if (l[1] !== c[1]) return 'minor';
+              if (l[2] !== c[2]) return 'patch';
+              return 'other';
+            }
+
+            const outdatedEntries = Object.entries(outdatedData || {})
+              .map(([pkg, info]) => {
+                const current = info.current || 'missing';
+                const wanted = info.wanted || '-';
+                const latest = info.latest || '-';
+                const updateType = classifyUpdate(current, latest);
+                return { pkg, current, wanted, latest, updateType };
+              })
+              .filter((item) => item.current !== item.latest)
+              .sort((a, b) => {
+                const ua = UPDATE_ORDER[a.updateType] ?? 99;
+                const ub = UPDATE_ORDER[b.updateType] ?? 99;
+                if (ua !== ub) return ua - ub;
+                return a.pkg.localeCompare(b.pkg);
+              });
+
+            const outdatedHash = hashPayload(outdatedEntries);
+
+            const outdatedRows = outdatedEntries.map(
+              (o) =>
+                `| \`${escapeCell(o.pkg)}\` | \`${escapeCell(o.current)}\` | \`${escapeCell(o.wanted)}\` | \`${escapeCell(o.latest)}\` | ${escapeCell(o.updateType)} |`
+            );
+
+            const outdatedBody = [
+              OUTDATED_MARKER,
+              `<!-- dependency-health-hash:${outdatedHash} -->`,
+              '',
+              `Automated dependency check found **${outdatedEntries.length}** outdated package(s) via \`npm outdated\`.`,
+              '',
+              '| Package | Current | Wanted | Latest | Type |',
+              '| --- | --- | --- | --- | --- |',
+              ...outdatedRows,
+              '',
+              `Run \`npm outdated\` locally to inspect updates. Checked in [workflow run ${context.runId}](${runUrl}).`,
+            ].join('\n');
+
+            await syncTrackedIssue({
+              marker: OUTDATED_MARKER,
+              hasFindings: outdatedEntries.length > 0,
+              title: `[Dependencies] ${outdatedEntries.length} outdated package(s) detected`,
+              body: outdatedBody,
+              labels: ['needs-triage'],
+              updatedComment: `Updated outdated dependency list from [workflow run ${context.runId}](${runUrl}).`,
+              resolvedComment: `All tracked dependencies are now up to date ([workflow run ${context.runId}](${runUrl})). Closing issue.`,
+            });
